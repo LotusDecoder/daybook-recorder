@@ -89,9 +89,8 @@ final class UploadQueue implements AutoCloseable {
         File f=store.file(row.id,".ogg");
         if(!f.isFile() || !RecordingStore.hash(f).equals(row.sha))throw new IOException("本地音频校验失败");
         HttpURLConnection c=(HttpURLConnection)new URL(endpoint).openConnection();active=c;
-        // HttpURLConnection readTimeout does not bound a stalled upload write.
-        ScheduledFuture<?> deadline=deadlines.schedule(c::disconnect,90,TimeUnit.SECONDS);
-        try {
+        try (UploadDeadline deadline=UploadDeadline.start(deadlines,System::nanoTime,c::disconnect,f.length(),cleanup)) {
+            if(closed)throw new InterruptedIOException();
             requireLocal(row.id);
             c.setInstanceFollowRedirects(false);c.setConnectTimeout(15000);c.setReadTimeout(45000);
             c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(f.length());
@@ -112,6 +111,7 @@ final class UploadQueue implements AutoCloseable {
                     if(closed)throw new InterruptedIOException();
                     requireLocal(row.id);
                     out.write(b,0,n);
+                    deadline.wrote();
                     sentLen+=n;
                     double elapsedSec=Math.max(0.05,(System.nanoTime()-startedNs)/1_000_000_000.0);
                     RuntimeTelemetry.httpUpload=new RuntimeTelemetry.Transfer(row.id,row.fileId,true,false,cleanup,sentLen,totalLen,row.duration,sentLen/elapsedSec);
@@ -129,10 +129,11 @@ final class UploadQueue implements AutoCloseable {
             JSONObject ack=readReply(c.getInputStream());
             if(!row.id.equals(ack.optString("import_key")) || !row.sha.equals(ack.optString("audio_sha256"))
                     || !"accepted".equals(ack.optString("status")))throw new IOException("中转回执校验失败");
+            deadline.finish();
             if(cleanup && !RecordingStore.hash(f).equals(row.sha))throw new IOException("本地音频在核对期间变化");
             requireLocal(row.id);
             return endpoint;
-        }finally {RuntimeTelemetry.httpUpload=null;deadline.cancel(false);c.disconnect();active=null;}
+        }finally {RuntimeTelemetry.httpUpload=null;c.disconnect();active=null;}
     }
     private void requireLocal(String id) throws IOException {
         RecordingStore.Row row=store.get(id);
